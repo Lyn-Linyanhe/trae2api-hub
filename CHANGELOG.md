@@ -30,6 +30,15 @@
 - 面板模型库读取同区域官方实时目录，仅供诊断：新增模型标为 `catalog_only`；分组遗漏不代表模型下线，畸形或空目录回退本区域快照。实时结果按账号凭据隔离且不落盘。
 - `?include_unavailable=1` 与 `/models/available` 需要面板会话。实时请求只使用该区域明确允许的 HTTPS 主机，不跟随重定向。
 
+## [Unreleased]
+
+### 修复（本地补丁，尚未上游化）
+
+- SOLO 通道（`/v1/agent/chat` 与走 SOLO 的 Chat Completions 模型）此前只把 `prompt_tokens` / `completion_tokens` / `total_tokens` 三个键写进记账，上游 `token_usage` 帧里的缓存与积分字段被静默丢弃，面板因此永远显示 0% 缓存命中。改为经 `_solo_usage()` 透传上游实际给出的 `cache_read_input_tokens` / `cache_creation_input_tokens` / `prompt_cache_hit_tokens` / `cached_tokens` / `reasoning_tokens` / `credits` 与 details 容器；上游没给的键不补，保持「未知」。上游把 usage 拆帧时按「有 prompt_tokens 的帧为准，其余并入」合并，不互相覆盖。
+- `trae_usage_to_openai()` 不再无条件写 `prompt_tokens_details.cached_tokens = 0`：只有上游真的报了缓存字段才写，否则留空。无条件补 0 会把「未上报」降级成「已知 0 命中」，`cached_reported` 随之误报为 True。
+- 回归覆盖：`test_issue_usage.py` 新增第 11 组（上报缓存 / 未报缓存 / 已知 0 / 拆帧合并 / `_solo_usage` 不补键）。
+
+
 ## [1.7.2] - 2026-11-23
 
 ### 修复

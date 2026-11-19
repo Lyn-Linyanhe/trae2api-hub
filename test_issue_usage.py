@@ -197,6 +197,16 @@ check("4 token 记为 0 而非缺失", r and r[0]["total_tokens"] == 0
       and r[0]["prompt_tokens"] == 0, r[:1])
 check("4 cached_reported=False（没报 cache）",
       r and r[0]["cached_reported"] is False, r[:1])
+check("4 credit_reported=False（仅 known-zero tokens 不是积分样本）",
+      r and r[0].get("credit_reported") is False, r[:1])
+
+reset()
+P.record_usage("m-free", {"prompt_tokens": 1, "completion_tokens": 1,
+                           "total_tokens": 2, "credits": 0}, stream=False,
+               elapsed_ms=1, account="1001")
+r = rows()
+check("4b 明确上游 credit=0 有 reported 标记",
+      r and r[0].get("credit_reported") is True and r[0].get("credit") == 0, r[:1])
 
 # ---------------------------------------------------------------------------
 # 5) 去重只认 request_id：同提示同毫秒也必须记两次
@@ -430,6 +440,88 @@ try:
 except TypeError as exc:
     _t = exc
 check("10 record_error 未知关键字仍报错（不静默吞）", isinstance(_t, TypeError), _t)
+
+# ---------------------------------------------------------------------------
+# 11) SOLO 通道的缓存口径：上游报了就透传，没报就是未知（不得补 0）
+# ---------------------------------------------------------------------------
+reset()
+P.trae_solo_chat = lambda account, payload: {
+    "content": "solo-ok", "reasoning": "", "tool_calls": [],
+    "finish_reason": "stop",
+    "usage": {"prompt_tokens": 80000, "completion_tokens": 200,
+              "total_tokens": 80200, "cache_read_input_tokens": 64000},
+}
+base, httpd, th = _serve()
+try:
+    status, text = _post(base + "/v1/agent/chat", {
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+finally:
+    httpd.shutdown()
+    httpd.server_close()
+r = rows()
+check("11 SOLO 上报缓存 -> cached_reported=True",
+      bool(r) and r[0].get("cached_reported") is True, r[:1])
+check("11 SOLO 缓存 token 落盘 64000",
+      bool(r) and r[0].get("cached_tokens") == 64000, r[:1])
+check("11 SOLO 产出 cache_hit_pct=80",
+      bool(r) and r[0].get("cache_hit_pct") == 80.0, r[:1])
+
+reset()
+P.trae_solo_chat = lambda account, payload: {
+    "content": "solo-ok", "reasoning": "", "tool_calls": [],
+    "finish_reason": "stop",
+    "usage": {"prompt_tokens": 80000, "completion_tokens": 200,
+              "total_tokens": 80200},
+}
+base, httpd, th = _serve()
+try:
+    status, text = _post(base + "/v1/agent/chat", {
+        "model": "deepseek-v4.1-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    })
+finally:
+    httpd.shutdown()
+    httpd.server_close()
+r = rows()
+check("11 SOLO 未报缓存 -> cached_reported=False",
+      bool(r) and r[0].get("cached_reported") is False, r[:1])
+check("11 SOLO 未报缓存 -> 不产出 cache_hit_pct",
+      bool(r) and "cache_hit_pct" not in r[0], r[:1])
+
+# _solo_usage：只透传上游给的键，缺的键不补
+su = P._solo_usage({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                    "cache_read_input_tokens": 4, "credits": 1.5})
+check("11 _solo_usage 保留缓存与积分字段",
+      su.get("cache_read_input_tokens") == 4 and su.get("credits") == 1.5, su)
+su2 = P._solo_usage({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})
+check("11 _solo_usage 不补未上报的缓存键",
+      "cache_read_input_tokens" not in su2 and "cached_tokens" not in su2, su2)
+check("11 _solo_usage 空帧返回空 dict",
+      P._solo_usage({"response": "x"}) == {} and P._solo_usage(None) == {})
+
+# trae_usage_to_openai：未报缓存时不得写 cached_tokens=0
+conv_unreported = P.trae_usage_to_openai(
+    {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105})
+check("11 trae_usage_to_openai 未报缓存 -> 不写 prompt_tokens_details",
+      "prompt_tokens_details" not in conv_unreported, conv_unreported)
+check("11 trae_usage_to_openai 未报缓存 -> 不写 cache_read_input_tokens",
+      "cache_read_input_tokens" not in conv_unreported, conv_unreported)
+conv_reported = P.trae_usage_to_openai(
+    {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+     "cache_read_input_tokens": 40})
+check("11 trae_usage_to_openai 已报缓存 -> 保留 40",
+      conv_reported.get("prompt_tokens_details", {}).get("cached_tokens") == 40
+      and conv_reported.get("cache_read_input_tokens") == 40, conv_reported)
+conv_zero = P.trae_usage_to_openai(
+    {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+     "cache_read_input_tokens": 0})
+check("11 trae_usage_to_openai 上报 0 -> 已知 0（保留键）",
+      conv_zero.get("prompt_tokens_details", {}).get("cached_tokens") == 0,
+      conv_zero)
 
 P.is_model_banned = _orig_banned
 if _orig_solo is not None:

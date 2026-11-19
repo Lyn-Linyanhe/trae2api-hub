@@ -841,6 +841,8 @@ def usage_fields(usage):
         "total_tokens": _usage_int(usage.get("total_tokens")),
         # issue #22：上游给的是**复数 credits**；保留单数兜底。
         "credit": usage.get("credits") or usage.get("credit") or 0,
+        "credit_reported": (("credits" in usage and usage.get("credits") is not None)
+                            or ("credit" in usage and usage.get("credit") is not None)),
         "original_credits": usage.get("original_credits") or 0,
         # billable 只记录不聚合（布尔求和无意义）。
         "billable": bool(usage.get("billable")),
@@ -6038,6 +6040,39 @@ def _solo_data_object(line):
     return event if isinstance(event, dict) else None
 
 
+def _solo_usage(event):
+    """SOLO token_usage 帧 -> 记账用 usage dict（保留缓存/积分字段）。
+
+    上游 usage 可能只给 prompt/completion/total，也可能带缓存口径
+    （cache_read_input_tokens / cached_tokens / prompt_cache_hit_tokens）和
+    积分（credits）。旧实现只挑三个 token 字段，缓存被静默丢弃，下游只能把
+    「未上报」当成「已知 0」，面板因此永远显示 0% 命中。这里原样透传上游给
+    的所有键，交给 usage_fields() 统一识别；上游没给的键不补，保持未知。
+    """
+    if not isinstance(event, dict):
+        return {}
+    usage = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if event.get(key) is not None:
+            try:
+                usage[key] = int(event[key])
+            except (TypeError, ValueError):
+                # prompt_tokens 是权威帧的标志；它畸形时整帧作废（与上游
+                # 口径一致），只丢坏键会让半截 usage 被当成完整记账。
+                if key == "prompt_tokens":
+                    return {}
+                usage.pop(key, None)
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens",
+                "prompt_cache_hit_tokens", "cached_tokens", "reasoning_tokens",
+                "credits", "credit", "original_credits"):
+        if event.get(key) is not None:
+            usage[key] = event[key]
+    for container in ("prompt_tokens_details", "completion_tokens_details"):
+        if isinstance(event.get(container), dict):
+            usage[container] = event[container]
+    return usage
+
+
 def _solo_tools(payload):
     """调用方 tools -> 上游 SOLO tools。
 
@@ -6238,6 +6273,41 @@ def _solo_tool_calls(slots):
             "function": {"name": name, "arguments": arguments},
         })
     return out
+def _solo_reasoning_effort(payload, model):
+    """Map OpenAI effort aliases to SOLO's advertised native levels."""
+    requested = requested_effort(payload)
+    if not requested:
+        return {}
+    meta = catalog_meta_for(model, "cn")
+    cfg = _thinking_config(meta)
+    if cfg.get("support_thinking") is not True and cfg.get("supported") is not True:
+        return {}
+    native = native_effort_options(meta)
+    if not native:
+        return {}
+
+    aliases = {
+        "none": "light", "minimal": "light", "min": "light",
+        "low": "light", "light": "light",
+        "medium": "high", "mid": "high", "normal": "high",
+        "default": "high", "high": "high",
+        "xhigh": "extra_high", "x-high": "extra_high",
+        "extra_high": "extra_high", "extra-high": "extra_high",
+        "very_high": "extra_high", "max": "extra_high",
+        "maximum": "extra_high", "ultra": "extra_high",
+    }
+    order = ("light", "high", "extra_high")
+    wanted = aliases.get(str(requested).strip().lower().replace(" ", "_"))
+    if not wanted:
+        return {}
+    if wanted not in native:
+        rank = order.index(wanted)
+        eligible = [level for level in order[:rank + 1] if level in native]
+        wanted = eligible[-1] if eligible else native[0]
+    # The pinned compatible relay also uses this top-level field for
+    # llm_utils_chat. Field acceptance by Trae itself still needs live
+    # verification; keep the mapping grounded in the advertised model options.
+    return {"reasoning_effort_level": wanted}
 
 
 def _solo_body(payload, model):
@@ -6259,6 +6329,8 @@ def _solo_body(payload, model):
     tools = _solo_tools(payload)
     if tools:
         body["tools"] = tools
+    # 思考档位：OpenAI 风格的 effort 映射到上游原生 light/high/extra_high。
+    body.update(_solo_reasoning_effort(payload, model))
     return body
 
 
@@ -6355,14 +6427,18 @@ def _solo_deltas(resp):
                     slot["arguments"] += fragment
         if event.get("finish_reason"):
             finish_reason = str(event["finish_reason"])
-        if "prompt_tokens" in event:
-            try:
-                usage = {key: int(event.get(key) or 0) for key in
-                         ("prompt_tokens", "completion_tokens", "total_tokens")}
-            except (TypeError, ValueError):
-                # 用量字段畸形只影响记账（记为 usage_missing），不能把已经
-                # 生成好的正文变成半截断流。
-                usage = None
+        # 上游可能把 usage 拆帧（先 token，后缓存/积分），也可能一帧给全：
+        # 有 prompt_tokens 的帧视为权威帧，其余并入已有 usage 而不覆盖。
+        # 畸形用量只影响记账（记为 usage_missing），不能把已生成正文变成断流。
+        try:
+            event_usage = _solo_usage(event)
+        except (TypeError, ValueError):
+            event_usage = {}
+        if event_usage:
+            if "prompt_tokens" in event_usage or not usage:
+                usage = event_usage
+            else:
+                usage.update(event_usage)
     if not finish_reason:
         raise UpstreamStatus(502, "SOLO stream ended before a finish reason or [DONE]")
     if tool_slots:
@@ -6799,19 +6875,32 @@ def trae_usage_to_openai(usage):
     prompt = _i(u.get("prompt_tokens"))
     completion = _i(u.get("completion_tokens"))
     total = _i(u.get("total_tokens")) or (prompt + completion)
-    cache_read = _i(u.get("cache_read_input_tokens"))
-    cache_write = _i(u.get("cache_creation_input_tokens"))
     reasoning = _i(u.get("reasoning_tokens"))
     out = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
         "completion_tokens_details": {"reasoning_tokens": reasoning},
-        # 面板/记账直接可用的 Trae 原生口径
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
     }
+    # 缓存只在**上游真的报了**的时候才写：无条件写 cached_tokens=0 会让下游把
+    # 「未上报」当成「已知 0 命中」，面板永远显示 0% 而不是「未知」。
+    cache_keys = ("cache_read_input_tokens", "cache_creation_input_tokens",
+                  "prompt_cache_hit_tokens", "cached_tokens")
+    details = u.get("prompt_tokens_details")
+    details = details if isinstance(details, dict) else {}
+    reported_cache = any(u.get(k) is not None for k in cache_keys) \
+        or details.get("cached_tokens") is not None
+    if reported_cache:
+        cache_read = _i(u.get("cache_read_input_tokens")
+                        if u.get("cache_read_input_tokens") is not None
+                        else (u.get("prompt_cache_hit_tokens")
+                              if u.get("prompt_cache_hit_tokens") is not None
+                              else details.get("cached_tokens")))
+        cache_write = _i(u.get("cache_creation_input_tokens"))
+        out["prompt_tokens_details"] = {"cached_tokens": cache_read}
+        # 面板/记账直接可用的 Trae 原生口径
+        out["cache_read_input_tokens"] = cache_read
+        out["cache_creation_input_tokens"] = cache_write
     for k, v in u.items():
         out.setdefault(k, v)
     return out
@@ -7823,8 +7912,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
     body_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     if usage_ctx is not None:
         usage_ctx["effort_requested"] = requested_effort(payload)
-        usage_ctx["effort"] = (body_obj.get("parameters") or {}).get(
-            "reasoning_effort")
+        parameters = body_obj.get("parameters") or {}
+        usage_ctx["effort"] = (parameters.get("reasoning_effort_level")
+                                or parameters.get("reasoning_effort"))
         usage_ctx["realm"] = realm
         usage_ctx["model_key"] = model_key
 
@@ -11028,7 +11118,9 @@ class Handler(BaseHTTPRequestHandler):
         record_usage(model, result.get("usage"), stream=bool(payload.get("stream")),
                      elapsed_ms=int((time.monotonic()-started)*1000),
                      account=account.uid, key_id=self._key_id_for_usage(),
-                     fp=prompt_fingerprint(payload.get("messages")), request_id=request_id)
+                     fp=prompt_fingerprint(payload.get("messages")), request_id=request_id,
+                     effort_requested=requested_effort(payload),
+                     effort=result.get("reasoning_effort_applied"))
         tool_calls = result.get("tool_calls") or []
         if payload.get("stream"):
             self._sse_begin()

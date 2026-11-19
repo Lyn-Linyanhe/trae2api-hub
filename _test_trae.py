@@ -1254,8 +1254,13 @@ def test_solo_channel():
             token="tok", uid="1001",
             extra={"device_id": "1234567890123456", "machine_id": "a" * 64})
 
+        wire_bodies = []
+
         def _run(lines, payload):
-            proxy.urllib.request.urlopen = lambda req, timeout=None: _FakeResp(lines)   # noqa: E731
+            def _capture(req, timeout=None):
+                wire_bodies.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp(lines)
+            proxy.urllib.request.urlopen = _capture
             try:
                 return solo_chat(account, payload)
             finally:
@@ -1273,6 +1278,40 @@ def test_solo_channel():
                 'data:{"finish_reason":"stop"}',
             ], dict(base))
             calls = out.get("tool_calls") or []
+            effort_response = ["data:{\"response\":\"ok\"}",
+                               "data:{\"finish_reason\":\"stop\"}"]
+            for effort, expected in (("low", "light"), ("high", "high"),
+                                     ("max", "extra_high")):
+                solo_result = _run(effort_response, dict(base, reasoning_effort=effort))
+                wire = wire_bodies[-1]
+                check("SOLO wire effort %s -> %s" % (effort, expected),
+                      wire.get("reasoning_effort_level") == expected
+                      and "reasoning_effort" not in wire, wire)
+                check("SOLO audit effort %s -> %s" % (effort, expected),
+                      solo_result.get("reasoning_effort_applied") == expected,
+                      solo_result.get("reasoning_effort_applied"))
+            check("SOLO effort 映射：已有档位时低档为 light",
+                  proxy._solo_reasoning_effort({"reasoning_effort":"low"}, "DeepSeek-V4.1-Flash")
+                  == {"reasoning_effort_level":"light"})
+            check("SOLO effort 映射：高档保持 high",
+                  proxy._solo_reasoning_effort({"reasoning_effort":"high"}, "DeepSeek-V4.1-Flash")
+                  == {"reasoning_effort_level":"high"})
+            check("SOLO effort 映射：max 钳制至 extra_high",
+                  proxy._solo_reasoning_effort({"reasoning_effort":"max"}, "DeepSeek-V4.1-Flash")
+                  == {"reasoning_effort_level":"extra_high"})
+            check("SOLO effort 映射：Responses reasoning.effort 被识别",
+                  proxy._solo_reasoning_effort({"reasoning":{"effort":"xhigh"}}, "DeepSeek-V4.1-Flash")
+                  == {"reasoning_effort_level":"extra_high"})
+            check("SOLO effort 映射：未声明思考的 V3 不下发",
+                  proxy._solo_reasoning_effort({"reasoning_effort":"high"}, "DeepSeek-V3") == {})
+            check("SOLO wire body 带归一后的 effort_level",
+                  wire_bodies[-1].get("reasoning_effort_level") == "extra_high",
+                  wire_bodies[-1])
+            check("SOLO 不带 effort 请求时不虚构档位",
+                  "reasoning_effort_level" not in wire_bodies[0])
+            check("SOLO wire body 只保留一个 effort 字段",
+                  "reasoning_effort" not in wire_bodies[-1]
+                  and "reasoning_effort_level" in wire_bodies[-1], wire_bodies[-1])
             check("集成：交错帧下 tool_calls 聚合正确",
                   len(calls) == 1 and calls[0]["function"]["arguments"] == '{"city":"北京"}', calls)
             check("集成：finish_reason 改成 tool_calls", out["finish_reason"] == "tool_calls")
